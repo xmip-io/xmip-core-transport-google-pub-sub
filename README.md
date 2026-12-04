@@ -1,6 +1,6 @@
 # xmip-core-transport-google-pub-sub
 
-Google Pub/Sub transport: a bearer token over the REST API — publish a Stream as one message to a topic, pull from a subscription and acknowledge each message once the runtime accepts it — a topic and a subscription are a Location. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+Google Pub/Sub transport: a bearer token over the REST API — publish a Stream as one message to a topic, pull from a subscription and acknowledge each message once the runtime accepts it — a topic and a subscription are a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 A Send Location publishes to the topic its `project` and `topic` settings name: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that topic, its address naming only the endpoint. A target naming another topic — `invoices`, or `projects/<project>/topics/invoices` — still wins (ADR-0064, amendment 2026-11-10).
 
@@ -21,4 +21,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

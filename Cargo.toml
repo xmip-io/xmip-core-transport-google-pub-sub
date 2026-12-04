@@ -3,7 +3,7 @@ name = "xmip-core-transport-google-pub-sub"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-google-pub-sub"
+repository = "https://github.com/xmip-io/xmip-core-transport-google-pub-sub"
 description = "Google Pub/Sub transport: a bearer token over the REST API — publish a Stream as one message to a topic, pull from a subscription and acknowledge each message once it is a Stream — a topic and a subscription are a Location. A xmip-core-transport technology."
 publish.workspace = true
 
