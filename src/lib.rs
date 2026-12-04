@@ -17,9 +17,10 @@
 //! plain HTTP/1.1 on a socket — `https://` with the `tls` feature, which is
 //! the http technology's TLS (ADR-0033). The token is the Location's
 //! secret, `secret = "<name>"`, a `password` the Administration Database
-//! keeps, read at each request (ADR-0019, amendment 2026-10-29; ADR-0015,
-//! amendment 2026-11-25). Obtaining it is outside: a token Google issues
-//! expires within the hour, and is set again.
+//! keeps, or a Party's `bearer` identity's (ADR-0019 clause 3), read at each
+//! request (ADR-0019, amendment 2026-10-29; ADR-0015, amendment
+//! 2026-11-25). Obtaining it is outside: a token Google issues expires
+//! within the hour, and is set again.
 //!
 //! ```text
 //! client.rs    Xmip's side: publish, pull, acknowledge, nack; JSON by serde
@@ -112,10 +113,11 @@ pub struct PubSubTransport {
     /// The connections kept to the service, shared by every client this
     /// makes.
     connections: Connections,
-    /// The secret the Location names, the bearer token, read at each
-    /// request (ADR-0019, amendment 2026-10-29; ADR-0015, amendment
-    /// 2026-11-25); `token` where it names none.
-    secret: Option<transport::Secured>,
+    /// The identity the Location presents — its own secret or a Party's
+    /// `bearer` identity — whose secret is the bearer token, read at each
+    /// request (ADR-0019, amendments 2026-10-29 and 2026-12-03; ADR-0015,
+    /// amendment 2026-11-25); `token` where it presents none.
+    presenting: Option<transport::Presenting>,
 }
 
 #[cfg(feature = "default")]
@@ -138,7 +140,7 @@ impl PubSubTransport {
             token: String::new(),
             timeout: None,
             connections: Connections::new(),
-            secret: None,
+            presenting: None,
         }
     }
 
@@ -149,15 +151,26 @@ impl PubSubTransport {
         self
     }
 
-    /// The client this transport speaks through, presenting the token the
-    /// Location's secret holds, read now, or the one it was built with.
+    /// The client this transport speaks through, presenting what the
+    /// identity it is handed says in `Authorization`, read now, or the
+    /// token it was built with.
     ///
     /// # Errors
-    /// Where the endpoint is not an HTTP URL, or the secret is not set,
-    /// cannot be read or is no password.
+    /// Where the endpoint is not an HTTP URL, the secret is not set, cannot
+    /// be read or is no password, or its presenter refuses it.
     pub fn client(&self) -> Result<Client> {
-        let token = transport::secured::presented(self.secret.as_ref(), &self.token, self.name())?;
-        let client = Client::new(&self.endpoint, &token)?;
+        let secure = net::Endpoint::parse(&self.endpoint)?.secure();
+        let channel = transport::Channel::protected_if(secure);
+        let presenting = self.presenting.as_ref();
+        let authorization = transport::presenting::said_in(
+            presenting,
+            transport::Frame::Authorization,
+            "",
+            &channel,
+            self.name(),
+        )?;
+        let authorization = authorization.unwrap_or_else(|| session::bearer(&self.token));
+        let client = Client::new(&self.endpoint, &authorization)?;
         let client = client.sharing(self.connections.clone());
         Ok(match self.timeout {
             Some(timeout) => client.timing_out_after(timeout),
@@ -289,7 +302,7 @@ impl Configured for PubSubTransport {
     }
 
     /// The bearer token is the Location's secret, never a setting
-    /// ([`Configured::secured_by`]); the transport is built without it. A
+    /// ([`Configured::presenting`]); the transport is built without it. A
     /// Receive Location publishes to no topic and a Send Location pulls
     /// from no subscription, so each leaves the other's empty.
     fn configured(address: &str, settings: &Read) -> Result<Self> {
@@ -301,11 +314,22 @@ impl Configured for PubSubTransport {
         ))
     }
 
-    /// The bearer token the Location's secret holds, presented with each
+    /// Pub/Sub's REST API takes an OAuth 2.0 access token in
+    /// `Authorization` (RFC 6750): what a Party presents is a `bearer`
+    /// identity.
+    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Authorization];
+
+    /// The Location's own secret is its token, presented as a bearer.
+    const OWN: &'static [transport::Form] = &[transport::Form::new(
+        transport::Frame::Authorization,
+        "Bearer",
+    )];
+
+    /// The bearer token the identity's secret holds, presented with each
     /// publish, pull, acknowledge and nack, read as it is made. A token
     /// names its own subject, so no setting names who presents it.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        self.secret = Some(secret);
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.presenting = Some(presenting);
         Ok(self)
     }
 
@@ -370,8 +394,8 @@ mod tests {
         );
         assert_eq!(built.timeout, Some(Duration::from_secs(5)));
         assert!(
-            built.token.is_empty() && built.secret.is_none(),
-            "the token is the Location's secret, which secured_by gives"
+            built.token.is_empty() && built.presenting.is_none(),
+            "the token is the Location's secret, which presenting gives"
         );
         let Err(refused) = PubSubTransport::open(endpoint, Applies::Send, &given[..1]) else {
             panic!("a Send Location's topic is required");
@@ -488,7 +512,7 @@ mod tests {
         let kept = Arc::new(Kept::default());
         let near = PubSubTransport::open(&location, Applies::Send, &given)
             .expect("built")
-            .secured_by(kept.secured("partner-x.pub-sub"))
+            .presenting(kept.presenting_in("partner-x.pub-sub", PubSubTransport::OWN))
             .expect("a Location presents its token");
         let own = PubSubTransport::own_target(&location);
         let unset = near.send(own, b"x").expect_err("not set");
@@ -501,6 +525,31 @@ mod tests {
         assert_eq!(
             events,
             [Event::Published(Taken::new(topic, b"UNA".to_vec()))]
+        );
+
+        // A Party's bearer identity presents its own token.
+        let party_token = Kept::drawn();
+        kept.set("party-x.pub-sub", xcore::SecretKind::Password, &party_token);
+        let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let far_end = serve(node("http://x", &party_token).session(), listener, 1);
+        let party = kept.party(
+            "party-x",
+            &[(PubSubTransport::OWN, "party-x", "party-x.pub-sub")],
+        );
+        assert!(
+            !format!("{party:?}").contains(&party_token),
+            "never its secret"
+        );
+        let location = format!("google-pub-sub://http://{address}");
+        let by_party = PubSubTransport::open(&location, Applies::Send, &given)
+            .expect("built")
+            .presenting(party)
+            .expect("a Location presents the Party's token");
+        by_party.send(own, b"UNB").expect("presented");
+        let (_, events) = far_end.join().expect("thread");
+        assert_eq!(
+            events,
+            [Event::Published(Taken::new(topic, b"UNB".to_vec()))]
         );
     }
 

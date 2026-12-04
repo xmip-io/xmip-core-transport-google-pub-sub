@@ -7,7 +7,8 @@
 //! `POST …:modifyAckDeadline`.
 //! Obtaining the token is outside this crate: a Location is configured
 //! with one — from a service account, a metadata server, or an operator —
-//! and hands it on as `Authorization: Bearer`.
+//! and hands on what its identity's presenter says of it,
+//! `Authorization: Bearer` (`authenticate/bearer`), as it is.
 
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ pub struct Received {
 
 pub struct Client {
     endpoint: Endpoint,
-    token: String,
+    authorization: String,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared with the transport
     /// that made this client.
@@ -46,14 +47,15 @@ pub struct Client {
 impl Client {
     /// Speak to the Pub/Sub endpoint at `endpoint` — `http://host:port` or
     /// `https://host:port`, `https://pubsub.googleapis.com` in the cloud —
-    /// presenting `token`.
+    /// presenting `authorization`, the `Authorization` value its identity's
+    /// presenter said: `Bearer <token>`.
     ///
     /// # Errors
     /// Where `endpoint` is not an HTTP URL.
-    pub fn new(endpoint: &str, token: &str) -> Result<Self> {
+    pub fn new(endpoint: &str, authorization: &str) -> Result<Self> {
         Ok(Self {
             endpoint: Endpoint::parse(endpoint)?,
-            token: token.to_string(),
+            authorization: authorization.to_string(),
             timeout: None,
             connections: Connections::new(),
         })
@@ -140,7 +142,7 @@ impl Client {
     fn call(&self, resource: &str, verb: &str, body: &[u8]) -> Result<Value> {
         let request = Request::new("POST", format!("/v1/{resource}:{verb}"))
             .header("Host", &self.endpoint.authority())
-            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Authorization", &self.authorization)
             .header("Content-Type", "application/json")
             .body(body);
         let answer =
@@ -215,9 +217,12 @@ mod tests {
                 .collect();
             (session, events)
         });
-        let client = Client::new(&format!("http://{address}"), "ya29.token")
-            .expect("endpoint")
-            .timing_out_after(Duration::from_secs(2));
+        let client = Client::new(
+            &format!("http://{address}"),
+            &crate::session::bearer("ya29.token"),
+        )
+        .expect("endpoint")
+        .timing_out_after(Duration::from_secs(2));
         let id = client.publish(TOPIC, b"UNA:+.? '").expect("published");
         assert!(!id.is_empty(), "an id came back");
         client.publish(TOPIC, &[0, 0xff, b'\n']).expect("published");

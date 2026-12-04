@@ -48,6 +48,14 @@ struct Held {
     in_flight: bool,
 }
 
+/// The `Authorization` a far end expects of `token`: what a loopback's near
+/// end, built with the token rather than handed an identity, presents
+/// beside it, so the pair agree in one place.
+#[must_use]
+pub fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
 pub struct Session {
     token: String,
     topics: BTreeMap<String, Vec<Held>>,
@@ -113,7 +121,7 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let bearer = format!("Bearer {}", self.token);
+        let bearer = bearer(&self.token);
         let presented = request.header_value("authorization").unwrap_or_default();
         if !codec::constant_time::equal(presented.as_bytes(), bearer.as_bytes()) {
             return refused(401, "UNAUTHENTICATED", "Request had invalid credentials");

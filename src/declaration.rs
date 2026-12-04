@@ -5,7 +5,8 @@ use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 
 /// Every setting a Location takes beyond its address, the REST API's
 /// endpoint, `https://pubsub.googleapis.com` in the cloud. The bearer
-/// token is the Location's `secret`, never a setting.
+/// token is the Location's `secret`, never a setting, or a Party's `bearer`
+/// identity's (ADR-0019 clause 3).
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
     settings: &[
