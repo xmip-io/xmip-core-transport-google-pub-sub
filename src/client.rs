@@ -46,7 +46,7 @@ pub struct Client {
 
 impl Client {
     /// Speak to the Pub/Sub endpoint at `endpoint` — `http://host:port` or
-    /// `https://host:port`, `https://pubsub.googleapis.com` in the cloud —
+    /// `https://host:port`, `https://pubsub.googleapis.com` at Google —
     /// presenting `authorization`, the `Authorization` value its identity's
     /// presenter said: `Bearer <token>`.
     ///

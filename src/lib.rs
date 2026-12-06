@@ -3,9 +3,9 @@
 //! Streams that arrive as messages on a Pub/Sub subscription. One message
 //! is one Stream, its id kept beside it.
 //!
-//! Pub/Sub is the message bus of every organization that lives in Google
-//! Cloud: a topic, and subscriptions that keep what is published to it
-//! until each reader acknowledges. Its REST API is four calls: publish
+//! Pub/Sub is Google's hosted message bus: a topic, and subscriptions that
+//! keep what is published to it until each reader acknowledges. Its REST
+//! API is four calls: publish
 //! to a topic, pull from a subscription, acknowledge what was pulled, or
 //! set its deadline to zero to have it offered again. A Receive Location
 //! pulls and hands each message on as a Stream, still in flight; it
@@ -123,7 +123,7 @@ pub struct PubSubTransport {
 #[cfg(feature = "default")]
 impl PubSubTransport {
     /// Speak to the endpoint at `endpoint` — `https://pubsub.googleapis.com`
-    /// in the cloud, `http://host:port` for a stand-in — in `project`,
+    /// for Google's own, `http://host:port` for a stand-in — in `project`,
     /// publishing to `topic` and pulling from `subscription`.
     #[must_use]
     pub fn new(

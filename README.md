@@ -1,22 +1,39 @@
 # xmip-core-transport-google-pub-sub
 
-Google Pub/Sub transport: a bearer token over the REST API — publish a Stream as one message to a topic, pull from a subscription and acknowledge each message once the runtime accepts it — a topic and a subscription are a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Google Pub/Sub through its REST API (representational state transfer application programming interface) with a bearer token: one message is one Stream, its id kept beside it and its attributes as headers in the `google-pub-sub` namespace. A Receive Location pulls from a subscription and acknowledges each message once the runtime has given its verdict; a Send Location publishes a Stream as one message to a topic. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Send Location publishes to the topic its `project` and `topic` settings name: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that topic, its address naming only the endpoint. A target naming another topic — `invoices`, or `projects/<project>/topics/invoices` — still wins (ADR-0064, amendment 2026-11-10).
+A Location's address is the API's endpoint, `google-pub-sub://https://pubsub.googleapis.com`. Requests go on connections kept between them (`http::endpoint::Connections`, HTTP/1.1, the Hypertext Transfer Protocol), which the transport hands to every client it makes. The origin URI (Uniform Resource Identifier) is `google-pub-sub://projects/<project>/subscriptions/<subscription>#<id>` for what was pulled.
 
-Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1): the transport holds them and hands them to every client it makes, so a call costs one exchange and not a connect, a TLS handshake and a `Connection: close`, as it did until 2026-09-27.
+A pull takes up to ten messages (`MAX_MESSAGES`), and no more than the runtime has room for. A subscription is not an artifact anyone claims: a pulled message is in flight until it is acknowledged, which is the subscription's own claim, so `Transport::claims` answers none.
 
-## The Location's secret is its bearer token
+A Send Location publishes to the topic its `project` and `topic` settings name: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), read through `transport::destination::named`. A target naming another topic still wins, `invoices` or `projects/<project>/topics/invoices` (ADR-0064, amendment 2026-11-10). A message carries at most ten mebibytes (`ceiling`), base64 on the wire, so a send gathers the whole body; an empty Stream is refused before a request is made, since a message has data or an attribute and an empty Stream has neither (`refusal`).
 
-A Location names its secret, `secret = "<name>"`: a `password` secret holding the bearer token, kept sealed in the Administration Database and never in configuration, set with `Set-XmipSecret` or `xmip secret --set` (ADR-0019, amendment 2026-10-29). Every publish, pull, acknowledge and nack presents it as `Authorization: Bearer`, read as the request is made (`transport::presenting::presented`; ADR-0015, amendment 2026-11-25), so a token set again reaches the next request without a restart. No setting names who presents it: a token names its own subject. A token Google issues expires within the hour, and the operator sets it again before it does; exchanging a service account's key for a token is not built. A Location that names no secret presents an empty token, which Pub/Sub refuses. A Location presenting a Party's `bearer` identity (ADR-0019 clause 3, amendment 2026-12-04: `Configured::FRAMES` = `Authorization`, in which `authenticate/bearer` presents `Bearer`) presents that identity's token instead.
+## Acknowledgement
 
-## How a pulled message is acknowledged
+A receive acknowledges nothing: every message a pull hands on is whole and stays in flight until the runtime gives its verdict after the whole receive cycle (runtime-model section 5).
 
-A receive acknowledges nothing: every message a pull hands on is whole and stays in flight until the runtime gives its verdict after the whole receive cycle (runtime-model section 5). Accepted acknowledges its ack id (`:acknowledge`); Refused acknowledges it too: a subscription's dead-letter policy moves a message only after its maximum delivery attempts, and no call dead-letters one message, so a refused message is acknowledged and not pulled again; the runtime has audited the refusal, and from Message creation on the Stream is kept in Xmip (ADR-0013). Failed nacks it (`:modifyAckDeadline` to zero seconds), so the next pull gets it rather than after the subscription's acknowledgement deadline lapses. A crash before the verdict leaves the message to that deadline: at-least-once, never a loss. The acknowledge is the one the receive made until 2026-10-02; the nack is one more request on a kept connection, made only for a failed cycle.
+- Accepted acknowledges its ack id (`:acknowledge`).
+- Refused acknowledges it too: a subscription's dead-letter policy moves a message only after its maximum delivery attempts, and no call dead-letters one message, so a refused message is acknowledged and not pulled again. The runtime has audited the refusal (ADR-0013).
+- Failed nacks it (`:modifyAckDeadline` to zero seconds), so the next pull gets it rather than after the subscription's acknowledgement deadline lapses.
+
+A crash before the verdict leaves the message to that deadline: at least once, never a loss.
+
+## Security
+
+- **The wire.** Xmip's TLS (Transport Layer Security, [xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls)) both ways, through the http technology's `tls` feature, which the service links: an `https://` endpoint is protected, an `http://` one, as the tests' far end, is in the clear.
+- **What it presents.** A bearer token in `Authorization: Bearer` (`Configured::FRAMES` is `Authorization`, `Configured::OWN` is `Bearer`), on every publish, pull, acknowledge and nack, read as the request is made, so a token set again reaches the next request without a restart (ADR-0015, amendment 2026-11-25). The token is the Location's own `secret`, a `password` secret kept sealed in the Administration Database and set with `Set-XmipSecret` or `xmip secret <name> --set` (ADR-0019, amendment 2026-10-29), or a Party's `bearer` identity, presented by [xmip-core-authenticate-bearer](https://github.com/xmip-io/xmip-core-authenticate-bearer) (ADR-0019 clause 3). No setting names who presents it: a token names its own subject. A Location naming no secret presents an empty token, which the service refuses.
+- **Not spoken yet.** A service account's key exchanged for a token (open problem 213): a token Google issues lives an hour at most, and an operator sets it again before then; open problem 278.
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `project`, `topic`, `subscription` and `timeout`, and `SCHEMES`, `google-pub-sub`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the http technology, and with it TLS — are behind the default feature, and `tls`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a Pub/Sub Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings below and the scheme `google-pub-sub`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The bearer token is never a setting.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `project` | both | required | the Google project holding the topic and subscription |
+| `topic` | send | required | where a message is published, unless the target names another |
+| `subscription` | receive | required | where messages are pulled and acknowledged |
+| `timeout` | both | optional | the wait on an endpoint that stops answering |
 
 ## Verification
 
