@@ -261,17 +261,20 @@ fn acknowledged(document: &Value) -> Vec<String> {
 }
 
 fn answer(body: &Value) -> Response {
-    Response::new(200)
-        .header("Content-Type", "application/json; charset=UTF-8")
-        .body(body.to_string().as_bytes())
+    answered(200, body)
 }
 
 fn refused(code: u16, status: &str, message: &str) -> (Event, Response) {
     let body = json!({ "error": { "code": code, "message": message, "status": status } });
-    let response = Response::new(code)
-        .header("Content-Type", "application/json; charset=UTF-8")
-        .body(body.to_string().as_bytes());
-    (Event::Refused(status.to_string()), response)
+    (Event::Refused(status.to_string()), answered(code, &body))
+}
+
+/// `body` as the answer with `code`, its text moved into the body.
+fn answered(code: u16, body: &Value) -> Response {
+    Response {
+        body: body.to_string().into_bytes(),
+        ..Response::new(code).header("Content-Type", "application/json; charset=UTF-8")
+    }
 }
 
 #[cfg(test)]

@@ -73,6 +73,8 @@ mod loopback;
 pub mod session;
 
 #[cfg(feature = "default")]
+use std::borrow::Cow;
+#[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::time::Duration;
@@ -230,13 +232,13 @@ impl PubSubTransport {
         )
     }
 
-    /// The topic a target names in full, a name alone in this transport's
-    /// project, or its own where it names none.
-    fn resolve(&self, target: &str) -> String {
+    /// The topic a target names in full, lent; a name alone in this
+    /// transport's project, or its own where it names none.
+    fn resolve<'a>(&self, target: &'a str) -> Cow<'a, str> {
         match transport::destination::named(target) {
-            None => self.topic_name(),
-            Some(full) if full.starts_with("projects/") => full.to_string(),
-            Some(name) => format!("projects/{}/topics/{name}", self.project),
+            None => Cow::Owned(self.topic_name()),
+            Some(full) if full.starts_with("projects/") => Cow::Borrowed(full),
+            Some(name) => Cow::Owned(format!("projects/{}/topics/{name}", self.project)),
         }
     }
 }
@@ -272,12 +274,13 @@ impl Transport for PubSubTransport {
     /// zero — so the next pull gets it again.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let client = Arc::new(self.client()?);
-        let subscription = self.subscription_name();
+        // Shared by every acknowledgement of the pull, not copied for each.
+        let subscription: Arc<str> = Arc::from(self.subscription_name());
         let pulled = client.pull(&subscription, most)?;
         let mut arrived = Vec::with_capacity(pulled.len());
         for message in pulled {
             let origin = origin(&subscription, &message.id);
-            let (client, from) = (Arc::clone(&client), subscription.clone());
+            let (client, from) = (Arc::clone(&client), Arc::clone(&subscription));
             let ack_ids = [message.ack_id];
             let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
                 Verdict::Accepted | Verdict::Refused(_) => client.acknowledge(&from, &ack_ids),

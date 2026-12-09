@@ -102,7 +102,7 @@ impl Client {
         // took long enough in a debug build that the far end stopped waiting
         // for the connection (2026-09-24).
         let body = format!(r#"{{"messages":[{{"data":"{}"}}]}}"#, base64::encode(bytes));
-        let answer = self.call(topic, "publish", body.as_bytes())?;
+        let answer = self.call(topic, "publish", body.into_bytes())?;
         answer
             .pointer("/messageIds/0")
             .and_then(Value::as_str)
@@ -120,12 +120,12 @@ impl Client {
     pub fn pull(&self, subscription: &str, most: usize) -> Result<Vec<Received>> {
         let most = u8::try_from(most).map_or(MAX_MESSAGES, |most| most.clamp(1, MAX_MESSAGES));
         let document = json!({ "maxMessages": most });
-        let answer = self.call(subscription, "pull", document.to_string().as_bytes())?;
-        let received_messages = answer.get("receivedMessages").and_then(Value::as_array);
-        received_messages.map_or_else(
-            || Ok(Vec::new()),
-            |each| each.iter().map(received).collect(),
-        )
+        let mut answer = self.call(subscription, "pull", document.to_string().into_bytes())?;
+        // Each message's texts are taken out of the answer, not copied.
+        match answer.get_mut("receivedMessages").map(Value::take) {
+            Some(Value::Array(each)) => each.into_iter().map(received).collect(),
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// Acknowledge the messages `ack_ids` were received with: they are
@@ -135,8 +135,12 @@ impl Client {
     /// Where the endpoint refused or could not be reached.
     pub fn acknowledge(&self, subscription: &str, ack_ids: &[String]) -> Result<()> {
         let document = json!({ "ackIds": ack_ids });
-        self.call(subscription, "acknowledge", document.to_string().as_bytes())
-            .map(|_| ())
+        self.call(
+            subscription,
+            "acknowledge",
+            document.to_string().into_bytes(),
+        )
+        .map(|_| ())
     }
 
     /// Nack the messages `ack_ids` were received with — their deadline set
@@ -150,17 +154,21 @@ impl Client {
         self.call(
             subscription,
             "modifyAckDeadline",
-            document.to_string().as_bytes(),
+            document.to_string().into_bytes(),
         )
         .map(|_| ())
     }
 
-    fn call(&self, resource: &str, verb: &str, body: &[u8]) -> Result<Value> {
-        let request = Request::new("POST", format!("/v1/{resource}:{verb}"))
-            .header("Host", &self.endpoint.authority())
-            .header("Authorization", &self.authorization)
-            .header("Content-Type", "application/json")
-            .body(body);
+    /// One `POST` of `body` to `resource`'s `verb`: the body moves into the
+    /// request, never copied.
+    fn call(&self, resource: &str, verb: &str, body: Vec<u8>) -> Result<Value> {
+        let request = Request {
+            body,
+            ..Request::new("POST", format!("/v1/{resource}:{verb}"))
+                .header("Host", &self.endpoint.authority())
+                .header("Authorization", &self.authorization)
+                .header("Content-Type", "application/json")
+        };
         let answer =
             self.connections
                 .exchange(&self.endpoint, self.timeout, Offer::Http11, &request)?;
@@ -170,24 +178,36 @@ impl Client {
     }
 }
 
-/// One received message as the API writes it, read back.
-fn received(value: &Value) -> Result<Received> {
-    let data = base64::decode(text(value, "/message/data"))
+/// One received message as the API writes it, read back: its texts taken
+/// out of `value`.
+fn received(mut value: Value) -> Result<Received> {
+    let data = base64::decode(text(&value, "/message/data"))
         .map_err(|e| protocol_error(format!("a message whose data is not base64: {e}")))?;
+    let attributes = match value.pointer_mut("/message/attributes").map(Value::take) {
+        Some(Value::Object(attributes)) => attributes
+            .into_iter()
+            .filter_map(|(name, value)| match value {
+                Value::String(value) => Some((name, value)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     Ok(Received {
-        ack_id: text(value, "/ackId").to_string(),
-        id: text(value, "/message/messageId").to_string(),
+        ack_id: taken(&mut value, "/ackId"),
+        id: taken(&mut value, "/message/messageId"),
         data,
-        attributes: value
-            .pointer("/message/attributes")
-            .and_then(Value::as_object)
-            .map_or_default(|attributes| {
-                attributes
-                    .iter()
-                    .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
-                    .collect()
-            }),
+        attributes,
     })
+}
+
+/// The text a document holds at `pointer`, taken out of it: empty where it
+/// holds none or holds no text there.
+fn taken(document: &mut Value, pointer: &str) -> String {
+    match document.pointer_mut(pointer).map(Value::take) {
+        Some(Value::String(text)) => text,
+        _ => String::new(),
+    }
 }
 
 /// The text a document holds at `pointer`, on either side: empty where it
@@ -288,14 +308,14 @@ mod tests {
                 .retryable
         );
         assert_matches!(
-            received(&json!({ "message": { "data": "not base64!" } })),
+            received(json!({ "message": { "data": "not base64!" } })),
             Err(_)
         );
     }
 
     #[test]
     fn a_pulled_message_keeps_the_attributes_its_publisher_set() {
-        let pulled = received(&json!({
+        let pulled = received(json!({
             "ackId": "a1",
             "message": { "messageId": "m1", "data": "", "attributes": { "sender": "c1" } }
         }))
@@ -304,5 +324,6 @@ mod tests {
             pulled.attributes,
             [("sender".to_string(), "c1".to_string())]
         );
+        assert_eq!((pulled.ack_id.as_str(), pulled.id.as_str()), ("a1", "m1"));
     }
 }
