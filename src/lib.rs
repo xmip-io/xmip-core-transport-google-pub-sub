@@ -360,15 +360,12 @@ mod tests {
     use transport::Taken;
     use transport::loopback::Loopback;
     use transport::socket;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     #[test]
     fn a_send_location_publishes_to_its_topic_and_a_target_naming_another_wins() {
         let location = "google-pub-sub://pubsub.googleapis.com";
-        let given = [
-            ("project".to_string(), Given::Text("party-x".to_string())),
-            ("topic".to_string(), Given::Text("orders".to_string())),
-        ];
+        let given = [given("project", "party-x"), given("topic", "orders")];
         let sent = PubSubTransport::open(location, Applies::Send, &given).expect("built");
         let own = sent.resolve(PubSubTransport::own_target(location));
         assert_eq!(own, "projects/party-x/topics/orders");
@@ -377,15 +374,12 @@ mod tests {
 
     #[test]
     fn google_pub_sub_declares_its_settings_and_reads_through_them() {
-        assert_eq!(PubSubTransport::SETTINGS.problems(), Vec::<String>::new());
+        PubSubTransport::SETTINGS.assert_sound();
         let endpoint = "https://pubsub.googleapis.com";
         let given = [
-            ("project".to_string(), Given::Text("party-x".to_string())),
-            (
-                "subscription".to_string(),
-                Given::Text("orders-xmip".to_string()),
-            ),
-            ("timeout".to_string(), Given::Text("5s".to_string())),
+            given("project", "party-x"),
+            given("subscription", "orders-xmip"),
+            given("timeout", "5s"),
         ];
         let built = PubSubTransport::open(endpoint, Applies::Receive, &given).expect("built");
         assert_eq!(
@@ -504,10 +498,7 @@ mod tests {
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let far_end = serve(node("http://x", &drawn).session(), listener, 1);
-        let given = [
-            ("project".to_string(), Given::Text("party-x".to_string())),
-            ("topic".to_string(), Given::Text("orders".to_string())),
-        ];
+        let given = [given("project", "party-x"), given("topic", "orders")];
         let location = format!("google-pub-sub://http://{address}");
         let kept = Arc::new(Kept::default());
         let near = PubSubTransport::open(&location, Applies::Send, &given)
