@@ -101,6 +101,8 @@ pub fn refusal(bytes: &[u8]) -> Option<String> {
         .then(|| "a message has data or an attribute, and an empty Stream has neither".to_string())
 }
 
+/// A topic and a subscription, as a Location publishes to the one and
+/// pulls from the other.
 #[cfg(feature = "default")]
 #[derive(Clone)]
 pub struct PubSubTransport {
@@ -118,6 +120,21 @@ pub struct PubSubTransport {
     /// request (ADR-0019, amendments 2026-10-29 and 2026-12-03; ADR-0015,
     /// amendment 2026-11-25); `token` where it presents none.
     presenting: Option<transport::Presenting>,
+}
+
+/// Its token is a secret, so never shown.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for PubSubTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PubSubTransport")
+            .field("endpoint", &self.endpoint)
+            .field("project", &self.project)
+            .field("topic", &self.topic)
+            .field("subscription", &self.subscription)
+            .field("timeout", &self.timeout)
+            .field("presenting", &self.presenting)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -276,11 +293,11 @@ impl Transport for PubSubTransport {
     }
 
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
+        ceiling::within(outgoing.len(), ceiling(), "one Pub/Sub message carries")?;
         let bytes: &[u8] = &outgoing.gather()?;
         if let Some(why) = refusal(bytes) {
             return Err(TransportError::permanent(why));
         }
-        ceiling::within(bytes.len(), ceiling(), "one Pub/Sub message carries")?;
         self.client()?
             .publish(&self.resolve(target), bytes)
             .map(|_| ())
@@ -596,18 +613,12 @@ mod tests {
         assert!(loopback.refuses(b"").is_some());
     }
 
-    /// The System Tests' edge payloads, written here so the crate does not
-    /// depend on them, and one at the brim.
+    /// The capability's edge payloads (`transport::payload`), and one at the
+    /// brim.
     fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'x'; ceiling()]),
-        ]
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'x'; ceiling()]));
+        edges
     }
 
     #[test]

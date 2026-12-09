@@ -11,6 +11,7 @@
 //! answers at once.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::TcpListener;
 use std::time::Duration;
 
@@ -56,12 +57,26 @@ pub fn bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
 
+/// The far end: one token's topics, their messages held in memory, and
+/// the subscriptions that read them.
 pub struct Session {
     token: String,
     topics: BTreeMap<String, Vec<Held>>,
     subscriptions: BTreeMap<String, String>,
     next: usize,
     timeout: Option<Duration>,
+}
+
+/// The token it expects is a secret, so never shown.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("topics", &self.topics.len())
+            .field("subscriptions", &self.subscriptions)
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -201,10 +216,12 @@ impl Session {
                 &format!("Resource not found: {subscription}"),
             );
         };
-        let most = document["maxMessages"].as_u64().unwrap_or(1);
+        let most = document["maxMessages"]
+            .as_u64()
+            .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let mut received = Vec::new();
         for held in self.topics.entry(topic).or_default() {
-            if held.in_flight || received.len() as u64 == most {
+            if held.in_flight || received.len() == most {
                 continue;
             }
             held.in_flight = true;
@@ -240,7 +257,7 @@ impl Session {
     }
 
     /// `modifyAckDeadline`: only to zero seconds, which is how a Location
-    /// nacks what a receive cycle refused — the messages are offered to the
+    /// nacks what a receive cycle failed — the messages are offered to the
     /// next pull at once.
     fn nack(&mut self, subscription: &str, document: &Value) -> (Event, Response) {
         let Some(topic) = self.subscriptions.get(subscription).cloned() else {

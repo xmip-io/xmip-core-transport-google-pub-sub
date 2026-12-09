@@ -10,6 +10,7 @@
 //! and hands on what its identity's presenter says of it,
 //! `Authorization: Bearer` (`authenticate/bearer`), as it is.
 
+use std::fmt;
 use std::time::Duration;
 
 use codec::base64;
@@ -35,6 +36,8 @@ pub struct Received {
     pub attributes: Vec<(String, String)>,
 }
 
+/// One Pub/Sub endpoint as a Location speaks to it, each request bearing
+/// the token its identity's presenter said.
 pub struct Client {
     endpoint: Endpoint,
     authorization: String,
@@ -42,6 +45,16 @@ pub struct Client {
     /// The connections kept to the service, shared with the transport
     /// that made this client.
     connections: Connections,
+}
+
+/// Its `Authorization` carries a secret, so is never shown.
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("endpoint", &self.endpoint)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
