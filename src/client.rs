@@ -74,10 +74,11 @@ impl Client {
         })
     }
 
-    /// Give up on an endpoint that stops answering after `timeout`.
+    /// Give up on an endpoint that stops answering after `timeout`; wait
+    /// as long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -102,8 +103,9 @@ impl Client {
         // for the connection (2026-09-24).
         let body = format!(r#"{{"messages":[{{"data":"{}"}}]}}"#, base64::encode(bytes));
         let answer = self.call(topic, "publish", body.as_bytes())?;
-        answer["messageIds"][0]
-            .as_str()
+        answer
+            .pointer("/messageIds/0")
+            .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| protocol_error("a publish answered with no messageIds"))
     }
@@ -119,7 +121,8 @@ impl Client {
         let most = u8::try_from(most).map_or(MAX_MESSAGES, |most| most.clamp(1, MAX_MESSAGES));
         let document = json!({ "maxMessages": most });
         let answer = self.call(subscription, "pull", document.to_string().as_bytes())?;
-        answer["receivedMessages"].as_array().map_or_else(
+        let received_messages = answer.get("receivedMessages").and_then(Value::as_array);
+        received_messages.map_or_else(
             || Ok(Vec::new()),
             |each| each.iter().map(received).collect(),
         )
@@ -169,18 +172,15 @@ impl Client {
 
 /// One received message as the API writes it, read back.
 fn received(value: &Value) -> Result<Received> {
-    let text = |name: &str| value[name].as_str().unwrap_or_default().to_string();
-    let data = base64::decode(value["message"]["data"].as_str().unwrap_or_default())
+    let data = base64::decode(text(value, "/message/data"))
         .map_err(|e| protocol_error(format!("a message whose data is not base64: {e}")))?;
     Ok(Received {
-        ack_id: text("ackId"),
-        id: value["message"]["messageId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
+        ack_id: text(value, "/ackId").to_string(),
+        id: text(value, "/message/messageId").to_string(),
         data,
-        attributes: value["message"]["attributes"]
-            .as_object()
+        attributes: value
+            .pointer("/message/attributes")
+            .and_then(Value::as_object)
             .map_or_default(|attributes| {
                 attributes
                     .iter()
@@ -188,6 +188,15 @@ fn received(value: &Value) -> Result<Received> {
                     .collect()
             }),
     })
+}
+
+/// The text a document holds at `pointer`, on either side: empty where it
+/// holds none or holds no text there.
+pub(crate) fn text<'a>(document: &'a Value, pointer: &str) -> &'a str {
+    document
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 /// A 2xx answer as it is; anything else as a failure naming the status and
@@ -204,7 +213,12 @@ pub fn judge(response: Response) -> Result<Response> {
 fn reason(response: &Response) -> String {
     serde_json::from_slice::<Value>(&response.body)
         .ok()
-        .and_then(|error| error["error"]["message"].as_str().map(str::to_string))
+        .and_then(|error| {
+            error
+                .pointer("/error/message")?
+                .as_str()
+                .map(str::to_string)
+        })
         .unwrap_or_default()
 }
 
@@ -224,7 +238,7 @@ mod tests {
         let far_end = std::thread::spawn(move || {
             let mut session = Session::new("ya29.token")
                 .subscribing(SUBSCRIPTION, TOPIC)
-                .timing_out_after(Duration::from_secs(2));
+                .timing_out_after(Some(Duration::from_secs(2)));
             let events: Vec<Event> = (0..6)
                 .map(|_| session.serve_one(&listener).expect("served"))
                 .collect();
@@ -235,7 +249,7 @@ mod tests {
             &crate::session::bearer("ya29.token"),
         )
         .expect("endpoint")
-        .timing_out_after(Duration::from_secs(2));
+        .timing_out_after(Some(Duration::from_secs(2)));
         let id = client.publish(TOPIC, b"UNA:+.? '").expect("published");
         assert!(!id.is_empty(), "an id came back");
         client.publish(TOPIC, &[0, 0xff, b'\n']).expect("published");
@@ -271,7 +285,7 @@ mod tests {
         let failure = judge(Response::new(403).body(body)).expect_err("forbidden");
         assert!(!failure.retryable);
         assert_eq!(failure.message, "Pub/Sub answered 403 no");
-        assert!(Client::new("pubsub.local", "t").is_err());
+        assert_matches!(Client::new("pubsub.local", "t"), Err(_));
         let nobody = Client::new("http://127.0.0.1:1", "t").expect("ok");
         assert!(
             nobody
@@ -279,7 +293,10 @@ mod tests {
                 .expect_err("nobody")
                 .retryable
         );
-        assert!(received(&json!({ "message": { "data": "not base64!" } })).is_err());
+        assert_matches!(
+            received(&json!({ "message": { "data": "not base64!" } })),
+            Err(_)
+        );
     }
 
     #[test]

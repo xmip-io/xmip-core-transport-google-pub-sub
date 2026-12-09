@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as messages on a Pub/Sub subscription. One message
 //! is one Stream, its id kept beside it.
@@ -188,11 +197,9 @@ impl PubSubTransport {
         )?;
         let authorization = authorization.unwrap_or_else(|| session::bearer(&self.token));
         let client = Client::new(&self.endpoint, &authorization)?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        Ok(client
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout))
     }
 
     /// A far end that expects this transport's token and knows its
@@ -200,12 +207,9 @@ impl PubSubTransport {
     /// to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session =
-            Session::new(&self.token).subscribing(&self.subscription_name(), &self.topic_name());
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.token)
+            .subscribing(&self.subscription_name(), &self.topic_name())
+            .timing_out_after(self.timeout)
     }
 
     /// This transport's topic in full: `projects/<p>/topics/<t>`.
@@ -352,7 +356,7 @@ impl Configured for PubSubTransport {
 
     /// The connections its clients share, an HTTP/2 one's frames in a span
     /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.connections = self.connections.timed_by(clock);
         self
     }
@@ -595,7 +599,7 @@ mod tests {
         let failure = near.send("", b"").expect_err("empty");
         assert!(!failure.retryable);
         assert!(failure.message.contains("neither"), "{failure}");
-        assert!(refusal(b"x").is_none());
+        assert_eq!(refusal(b"x"), None);
     }
 
     #[test]
@@ -609,8 +613,8 @@ mod tests {
         );
         assert_eq!(loopback.name(), "google-pub-sub");
         assert_eq!(loopback.ceiling(), Some(ceiling()));
-        assert!(loopback.refuses(&[0xff]).is_none());
-        assert!(loopback.refuses(b"").is_some());
+        assert_eq!(loopback.refuses(&[0xff]), None);
+        assert_matches!(loopback.refuses(b""), Some(_));
     }
 
     /// The capability's edge payloads (`transport::payload`), and one at the
