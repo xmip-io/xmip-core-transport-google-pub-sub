@@ -226,6 +226,7 @@ fn reason(response: &Response) -> String {
 mod tests {
     use super::*;
     use crate::session::{Event, Session};
+    use http::{bearer, fixture};
     use std::assert_matches;
     use transport::socket;
 
@@ -235,21 +236,14 @@ mod tests {
     #[test]
     fn the_three_calls_reach_a_session_and_come_back_shaped_as_the_api_shapes_them() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = std::thread::spawn(move || {
-            let mut session = Session::new("ya29.token")
-                .subscribing(SUBSCRIPTION, TOPIC)
-                .timing_out_after(Some(Duration::from_secs(2)));
-            let events: Vec<Event> = (0..6)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        });
-        let client = Client::new(
-            &format!("http://{address}"),
-            &crate::session::bearer("ya29.token"),
-        )
-        .expect("endpoint")
-        .timing_out_after(Some(Duration::from_secs(2)));
+        let session = Session::new("ya29.token")
+            .subscribing(SUBSCRIPTION, TOPIC)
+            .timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = fixture::serving(session, listener, 6, Session::serve_one);
+        let authorization = bearer::authorization("ya29.token");
+        let client = Client::new(&format!("http://{address}"), &authorization)
+            .expect("endpoint")
+            .timing_out_after(Some(Duration::from_secs(2)));
         let id = client.publish(TOPIC, b"UNA:+.? '").expect("published");
         assert!(!id.is_empty(), "an id came back");
         client.publish(TOPIC, &[0, 0xff, b'\n']).expect("published");

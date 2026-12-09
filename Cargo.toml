@@ -18,9 +18,10 @@ transport = { workspace = true }
 # The settings this technology declares (xcore::settings), read through
 # transport::Configured (ADR-0064, amendment 2026-09-26).
 xcore = { workspace = true }
-# The endpoint parser, the request and its answer, and TLS
-# behind the `tls` feature — one TLS stack in the estate, the http
-# technology's (ADR-0033).
+# The endpoint parser, the request and its answer, the far end's serving,
+# the bearer token presented and compared in constant time
+# (`http::bearer`), and TLS behind the `tls` feature — one TLS stack in the
+# estate, the http technology's (ADR-0033).
 http = { workspace = true, optional = true }
 # HTTP/1.1 on the wire (`net::http`) and the URL an endpoint is
 # (`net::Endpoint`): the one codec every technology riding on HTTP calls.
@@ -34,6 +35,9 @@ codec = { workspace = true, optional = true }
 # The secrets a test sets, from the capability's test support and never a
 # production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
+# The far end's thread a test serves its requests on
+# (`http::fixture::serving`).
+http = { workspace = true, features = ["test-support"] }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",
