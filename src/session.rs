@@ -11,6 +11,7 @@
 //! answers at once.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::TcpListener;
 use std::time::Duration;
 
@@ -18,9 +19,10 @@ use codec::base64;
 use serde_json::{Value, json};
 use transport::Taken;
 use transport::error::Result;
+use transport::in_memory::Queues;
 
-use crate::{ceiling, origin, refusal};
-use http::server;
+use crate::{ceiling, client, origin, refusal};
+use http::{bearer, server};
 use net::http::{Request, Response};
 
 /// What the client did, as [`Session::serve_one`] reports it.
@@ -40,28 +42,25 @@ pub enum Event {
     Refused(String),
 }
 
-/// One message held, on its topic.
-#[derive(Clone, Debug)]
-struct Held {
-    id: String,
-    data: Vec<u8>,
-    in_flight: bool,
-}
-
-/// The `Authorization` a far end expects of `token`: what a loopback's near
-/// end, built with the token rather than handed an identity, presents
-/// beside it, so the pair agree in one place.
-#[must_use]
-pub fn bearer(token: &str) -> String {
-    format!("Bearer {token}")
-}
-
+/// The far end: one token's topics, their messages held in memory, and
+/// the subscriptions that read them.
 pub struct Session {
     token: String,
-    topics: BTreeMap<String, Vec<Held>>,
+    /// Each topic's messages, by topic.
+    topics: Queues<Vec<u8>>,
     subscriptions: BTreeMap<String, String>,
-    next: usize,
     timeout: Option<Duration>,
+}
+
+/// The token it expects is a secret, so never shown.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("messages", &self.topics.all().count())
+            .field("subscriptions", &self.subscriptions)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -70,17 +69,17 @@ impl Session {
     pub fn new(token: &str) -> Self {
         Self {
             token: token.to_string(),
-            topics: BTreeMap::new(),
+            topics: Queues::default(),
             subscriptions: BTreeMap::new(),
-            next: 1,
             timeout: None,
         }
     }
 
-    /// Give up on a client that stops mid-request after `timeout`.
+    /// Give up on a client that stops mid-request after `timeout`; wait as
+    /// long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -98,11 +97,8 @@ impl Session {
     #[must_use]
     pub fn messages(&self) -> BTreeMap<String, Vec<u8>> {
         self.topics
-            .iter()
-            .flat_map(|(topic, held)| {
-                held.iter()
-                    .map(move |m| (origin(topic, &m.id), m.data.clone()))
-            })
+            .all()
+            .map(|(topic, id, data)| (origin(topic, id), data.clone()))
             .collect()
     }
 
@@ -112,18 +108,11 @@ impl Session {
     /// # Errors
     /// Where the connection could not be accepted, broke, or sent nothing.
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
-        // A far end holds no Clock: its one request counts on the
-        // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
-        server::serve_one(listener, self.timeout, clock, |request| {
-            self.answer(request)
-        })
+        server::serve_one_at_far_end(listener, self.timeout, |request| self.answer(request))
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let bearer = bearer(&self.token);
-        let presented = request.header_value("authorization").unwrap_or_default();
-        if !codec::constant_time::equal(presented.as_bytes(), bearer.as_bytes()) {
+        if !bearer::presented(request, &self.token) {
             return refused(401, "UNAUTHENTICATED", "Request had invalid credentials");
         }
         let Some((resource, verb)) = request
@@ -147,16 +136,16 @@ impl Session {
     }
 
     fn publish(&mut self, topic: &str, document: &Value) -> (Event, Response) {
-        let Some(messages) = document["messages"].as_array() else {
+        let Some(messages) = document.get("messages").and_then(Value::as_array) else {
             return refused(400, "INVALID_ARGUMENT", "A publish names messages");
         };
         let mut decoded = Vec::with_capacity(messages.len());
         for message in messages {
-            let data = match base64::decode(message["data"].as_str().unwrap_or_default()) {
+            let data = match base64::decode(client::text(message, "/data")) {
                 Ok(data) => data,
                 Err(e) => return refused(400, "INVALID_ARGUMENT", &format!("Not base64: {e}")),
             };
-            if data.is_empty() && !message["attributes"].is_object() {
+            if data.is_empty() && !message.get("attributes").is_some_and(Value::is_object) {
                 return refused(400, "INVALID_ARGUMENT", &refusal(&data).unwrap_or_default());
             }
             if data.len() > ceiling() {
@@ -168,29 +157,19 @@ impl Session {
             }
             decoded.push(data);
         }
-        let mut ids = Vec::with_capacity(decoded.len());
-        let mut first = None;
-        for data in decoded {
-            let id = self.next.to_string();
-            self.next += 1;
-            first.get_or_insert_with(|| Taken::new(origin(topic, &id), data.clone()));
-            self.topics
-                .entry(topic.to_string())
-                .or_default()
-                .push(Held {
-                    id: id.clone(),
-                    data,
-                    in_flight: false,
-                });
-            ids.push(id);
-        }
-        match first {
-            Some(taken) => (
-                Event::Published(taken),
-                answer(&json!({ "messageIds": ids })),
-            ),
-            None => refused(400, "INVALID_ARGUMENT", "A publish with no messages"),
-        }
+        let mut decoded = decoded.into_iter();
+        let Some(data) = decoded.next() else {
+            return refused(400, "INVALID_ARGUMENT", "A publish with no messages");
+        };
+        let named = |sent: u64| sent.to_string();
+        let first = self.topics.push(topic, data.clone(), named);
+        let taken = Taken::new(origin(topic, &first), data);
+        let mut ids = vec![first];
+        ids.extend(decoded.map(|data| self.topics.push(topic, data, named)));
+        (
+            Event::Published(taken),
+            answer(&json!({ "messageIds": ids })),
+        )
     }
 
     fn pull(&mut self, subscription: &str, document: &Value) -> (Event, Response) {
@@ -201,22 +180,27 @@ impl Session {
                 &format!("Resource not found: {subscription}"),
             );
         };
-        let most = document["maxMessages"].as_u64().unwrap_or(1);
-        let mut received = Vec::new();
-        for held in self.topics.entry(topic).or_default() {
-            if held.in_flight || received.len() as u64 == most {
-                continue;
-            }
-            held.in_flight = true;
-            received.push(json!({
-                "ackId": format!("ack-{}", held.id),
-                "message": { "data": base64::encode(&held.data), "messageId": held.id },
-            }));
-        }
+        let most = document.get("maxMessages").and_then(Value::as_u64);
+        let Ok(most) = most.map_or(Ok(1), usize::try_from) else {
+            return refused(400, "INVALID_ARGUMENT", "maxMessages beyond what is held");
+        };
+        let received: Vec<Value> = self
+            .topics
+            .receive(&topic, most)
+            .into_iter()
+            .map(|(id, data)| {
+                json!({
+                    "ackId": format!("ack-{id}"),
+                    "message": { "data": base64::encode(data), "messageId": id },
+                })
+            })
+            .collect();
         let count = received.len();
         let mut body = json!({});
-        if count > 0 {
-            body["receivedMessages"] = Value::Array(received);
+        if count > 0
+            && let Some(fields) = body.as_object_mut()
+        {
+            fields.insert("receivedMessages".to_string(), Value::Array(received));
         }
         let event = Event::Pulled {
             subscription: subscription.to_string(),
@@ -234,13 +218,16 @@ impl Session {
             );
         };
         let ids = acknowledged(document);
-        let held = self.topics.entry(topic).or_default();
-        held.retain(|m| !(m.in_flight && ids.contains(&m.id)));
+        for id in &ids {
+            // One not in flight is let be, as the service lets a stale ack
+            // id be.
+            self.topics.delete(&topic, id);
+        }
         (Event::Acknowledged(ids), answer(&json!({})))
     }
 
     /// `modifyAckDeadline`: only to zero seconds, which is how a Location
-    /// nacks what a receive cycle refused — the messages are offered to the
+    /// nacks what a receive cycle failed — the messages are offered to the
     /// next pull at once.
     fn nack(&mut self, subscription: &str, document: &Value) -> (Event, Response) {
         let Some(topic) = self.subscriptions.get(subscription).cloned() else {
@@ -250,14 +237,13 @@ impl Session {
                 &format!("Resource not found: {subscription}"),
             );
         };
-        if document["ackDeadlineSeconds"].as_u64() != Some(0) {
+        if document.get("ackDeadlineSeconds").and_then(Value::as_u64) != Some(0) {
             return refused(400, "INVALID_ARGUMENT", "A deadline other than zero");
         }
         let ids = acknowledged(document);
-        for held in self.topics.entry(topic).or_default() {
-            if ids.contains(&held.id) {
-                held.in_flight = false;
-            }
+        for id in &ids {
+            // One not in flight is offered already: nothing to release.
+            self.topics.release(&topic, id);
         }
         (Event::Nacked(ids), answer(&json!({})))
     }
@@ -265,7 +251,8 @@ impl Session {
 
 /// The message ids a document's `ackIds` name.
 fn acknowledged(document: &Value) -> Vec<String> {
-    document["ackIds"].as_array().map_or_default(|each| {
+    let ack_ids = document.get("ackIds").and_then(Value::as_array);
+    ack_ids.map_or_default(|each| {
         each.iter()
             .filter_map(|ack| ack.as_str()?.strip_prefix("ack-"))
             .map(str::to_string)
@@ -274,17 +261,20 @@ fn acknowledged(document: &Value) -> Vec<String> {
 }
 
 fn answer(body: &Value) -> Response {
-    Response::new(200)
-        .header("Content-Type", "application/json; charset=UTF-8")
-        .body(body.to_string().as_bytes())
+    answered(200, body)
 }
 
 fn refused(code: u16, status: &str, message: &str) -> (Event, Response) {
     let body = json!({ "error": { "code": code, "message": message, "status": status } });
-    let response = Response::new(code)
-        .header("Content-Type", "application/json; charset=UTF-8")
-        .body(body.to_string().as_bytes());
-    (Event::Refused(status.to_string()), response)
+    (Event::Refused(status.to_string()), answered(code, &body))
+}
+
+/// `body` as the answer with `code`, its text moved into the body.
+fn answered(code: u16, body: &Value) -> Response {
+    Response {
+        body: body.to_string().into_bytes(),
+        ..Response::new(code).header("Content-Type", "application/json; charset=UTF-8")
+    }
 }
 
 #[cfg(test)]

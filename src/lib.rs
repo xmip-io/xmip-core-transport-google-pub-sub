@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as messages on a Pub/Sub subscription. One message
 //! is one Stream, its id kept beside it.
@@ -64,12 +73,16 @@ mod loopback;
 pub mod session;
 
 #[cfg(feature = "default")]
+use std::borrow::Cow;
+#[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
 pub use client::{Client, MAX_MESSAGES, Received};
+#[cfg(feature = "default")]
+use http::bearer;
 #[cfg(feature = "default")]
 use http::endpoint::Connections;
 #[cfg(feature = "default")]
@@ -101,6 +114,8 @@ pub fn refusal(bytes: &[u8]) -> Option<String> {
         .then(|| "a message has data or an attribute, and an empty Stream has neither".to_string())
 }
 
+/// A topic and a subscription, as a Location publishes to the one and
+/// pulls from the other.
 #[cfg(feature = "default")]
 #[derive(Clone)]
 pub struct PubSubTransport {
@@ -118,6 +133,21 @@ pub struct PubSubTransport {
     /// request (ADR-0019, amendments 2026-10-29 and 2026-12-03; ADR-0015,
     /// amendment 2026-11-25); `token` where it presents none.
     presenting: Option<transport::Presenting>,
+}
+
+/// Its token is a secret, so never shown.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for PubSubTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PubSubTransport")
+            .field("endpoint", &self.endpoint)
+            .field("project", &self.project)
+            .field("topic", &self.topic)
+            .field("subscription", &self.subscription)
+            .field("timeout", &self.timeout)
+            .field("presenting", &self.presenting)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -169,13 +199,11 @@ impl PubSubTransport {
             &channel,
             self.name(),
         )?;
-        let authorization = authorization.unwrap_or_else(|| session::bearer(&self.token));
+        let authorization = authorization.unwrap_or_else(|| bearer::authorization(&self.token));
         let client = Client::new(&self.endpoint, &authorization)?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        Ok(client
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout))
     }
 
     /// A far end that expects this transport's token and knows its
@@ -183,12 +211,9 @@ impl PubSubTransport {
     /// to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session =
-            Session::new(&self.token).subscribing(&self.subscription_name(), &self.topic_name());
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.token)
+            .subscribing(&self.subscription_name(), &self.topic_name())
+            .timing_out_after(self.timeout)
     }
 
     /// This transport's topic in full: `projects/<p>/topics/<t>`.
@@ -207,13 +232,13 @@ impl PubSubTransport {
         )
     }
 
-    /// The topic a target names in full, a name alone in this transport's
-    /// project, or its own where it names none.
-    fn resolve(&self, target: &str) -> String {
+    /// The topic a target names in full, lent; a name alone in this
+    /// transport's project, or its own where it names none.
+    fn resolve<'a>(&self, target: &'a str) -> Cow<'a, str> {
         match transport::destination::named(target) {
-            None => self.topic_name(),
-            Some(full) if full.starts_with("projects/") => full.to_string(),
-            Some(name) => format!("projects/{}/topics/{name}", self.project),
+            None => Cow::Owned(self.topic_name()),
+            Some(full) if full.starts_with("projects/") => Cow::Borrowed(full),
+            Some(name) => Cow::Owned(format!("projects/{}/topics/{name}", self.project)),
         }
     }
 }
@@ -249,12 +274,13 @@ impl Transport for PubSubTransport {
     /// zero — so the next pull gets it again.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let client = Arc::new(self.client()?);
-        let subscription = self.subscription_name();
+        // Shared by every acknowledgement of the pull, not copied for each.
+        let subscription: Arc<str> = Arc::from(self.subscription_name());
         let pulled = client.pull(&subscription, most)?;
         let mut arrived = Vec::with_capacity(pulled.len());
         for message in pulled {
             let origin = origin(&subscription, &message.id);
-            let (client, from) = (Arc::clone(&client), subscription.clone());
+            let (client, from) = (Arc::clone(&client), Arc::clone(&subscription));
             let ack_ids = [message.ack_id];
             let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
                 Verdict::Accepted | Verdict::Refused(_) => client.acknowledge(&from, &ack_ids),
@@ -276,11 +302,11 @@ impl Transport for PubSubTransport {
     }
 
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
+        ceiling::within(outgoing.len(), ceiling(), "one Pub/Sub message carries")?;
         let bytes: &[u8] = &outgoing.gather()?;
         if let Some(why) = refusal(bytes) {
             return Err(TransportError::permanent(why));
         }
-        ceiling::within(bytes.len(), ceiling(), "one Pub/Sub message carries")?;
         self.client()?
             .publish(&self.resolve(target), bytes)
             .map(|_| ())
@@ -335,7 +361,7 @@ impl Configured for PubSubTransport {
 
     /// The connections its clients share, an HTTP/2 one's frames in a span
     /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.connections = self.connections.timed_by(clock);
         self
     }
@@ -354,9 +380,8 @@ pub(crate) fn origin(resource: &str, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::fixture;
     use std::assert_matches;
-    use std::net::TcpListener;
-    use std::thread::JoinHandle;
     use transport::Taken;
     use transport::loopback::Loopback;
     use transport::socket;
@@ -403,26 +428,13 @@ mod tests {
             .timing_out_after(Duration::from_secs(2))
     }
 
-    fn serve(
-        mut session: Session,
-        listener: TcpListener,
-        requests: usize,
-    ) -> JoinHandle<(Session, Vec<Event>)> {
-        std::thread::spawn(move || {
-            let events = (0..requests)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        })
-    }
-
     #[test]
     fn an_accepted_or_refused_message_is_acknowledged_and_a_failed_one_is_pulled_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let near = node(&format!("http://{address}"), "ya29.token");
         // Three publishes, a pull, an acknowledge, a nack and an
         // acknowledge, a pull, an acknowledge.
-        let far_end = serve(near.session(), listener, 9);
+        let far_end = fixture::serving(near.session(), listener, 9, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own topic");
         near.send("orders", &[0, 0xff, b'\r', b'\n'])
             .expect("a name alone");
@@ -474,7 +486,8 @@ mod tests {
     #[test]
     fn a_wrong_token_is_refused_with_the_apis_own_status_and_message() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", "ya29.token").session(), listener, 1);
+        let session = node("http://x", "ya29.token").session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let failure = node(&format!("http://{address}"), "ya29.other")
             .send("", b"x")
             .expect_err("refused");
@@ -497,7 +510,8 @@ mod tests {
         use transport::secured::Kept;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", &drawn).session(), listener, 1);
+        let session = node("http://x", &drawn).session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let given = [given("project", "party-x"), given("topic", "orders")];
         let location = format!("google-pub-sub://http://{address}");
         let kept = Arc::new(Kept::default());
@@ -522,7 +536,8 @@ mod tests {
         let party_token = Kept::drawn();
         kept.set("party-x.pub-sub", xcore::SecretKind::Password, &party_token);
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", &party_token).session(), listener, 1);
+        let session = node("http://x", &party_token).session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let party = kept.party(
             "party-x",
             &[(PubSubTransport::OWN, "party-x", "party-x.pub-sub")],
@@ -569,7 +584,7 @@ mod tests {
         let failure = near.send("", b"").expect_err("empty");
         assert!(!failure.retryable);
         assert!(failure.message.contains("neither"), "{failure}");
-        assert!(refusal(b"x").is_none());
+        assert_eq!(refusal(b"x"), None);
     }
 
     #[test]
@@ -583,22 +598,16 @@ mod tests {
         );
         assert_eq!(loopback.name(), "google-pub-sub");
         assert_eq!(loopback.ceiling(), Some(ceiling()));
-        assert!(loopback.refuses(&[0xff]).is_none());
-        assert!(loopback.refuses(b"").is_some());
+        assert_eq!(loopback.refuses(&[0xff]), None);
+        assert_matches!(loopback.refuses(b""), Some(_));
     }
 
-    /// The System Tests' edge payloads, written here so the crate does not
-    /// depend on them, and one at the brim.
+    /// The capability's edge payloads (`transport::payload`), and one at the
+    /// brim.
     fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'x'; ceiling()]),
-        ]
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'x'; ceiling()]));
+        edges
     }
 
     #[test]
