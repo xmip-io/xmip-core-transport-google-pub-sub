@@ -288,6 +288,7 @@ impl Transport for PubSubTransport {
             });
             arrived.push(
                 Arrived::whole(origin, message.data, acknowledgement)
+                    .with_record(&["pubsub", &subscription, &message.id])
                     .detected()
                     .with_headers(Headers::of("google-pub-sub").text(message.attributes)),
             );
@@ -451,12 +452,14 @@ mod tests {
                 .origin_uri
                 .starts_with("google-pub-sub://projects/party-x/subscriptions/orders-xmip#")
         );
+        let source = second.source_record().expect("stable source");
         second.failed().expect("nacked");
         third
             .refused(transport::Refusal::Unacceptable)
             .expect("acknowledged");
         let again = near.receive().expect("pulled again");
         assert_eq!(again.len(), 1, "the failed one, and only it");
+        assert_eq!(again[0].source_record(), Some(source));
         let again = again.into_iter().next().expect("one").taken().expect("ok");
         assert_eq!(again.bytes, [0, 0xff, b'\r', b'\n']);
         let (session, events) = far_end.join().expect("thread");
