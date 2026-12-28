@@ -5,10 +5,9 @@
 //! a shape serde reads: `POST /v1/projects/<p>/topics/<t>:publish`,
 //! `POST /v1/projects/<p>/subscriptions/<s>:pull`, `POST …:acknowledge`,
 //! `POST …:modifyAckDeadline`.
-//! Obtaining the token is outside this crate: a Location is configured
-//! with one — from a service account, a metadata server, or an operator —
-//! and hands on what its identity's presenter says of it,
-//! `Authorization: Bearer` (`authenticate/bearer`), as it is.
+//! The token is what its identity's presenter says, `Authorization: Bearer`
+//! (`authenticate/bearer`), as it is, or one had for a service account's key
+//! and renewed as a call finds it near its end (`http::grant`).
 
 use std::fmt;
 use std::time::Duration;
@@ -18,6 +17,7 @@ use serde_json::{Value, json};
 use transport::error::{Result, protocol_error};
 
 use http::endpoint::{Connections, Offer};
+use http::grant::Authorization;
 use http::status;
 use net::Endpoint;
 use net::http::{Request, Response};
@@ -37,10 +37,11 @@ pub struct Received {
 }
 
 /// One Pub/Sub endpoint as a Location speaks to it, each request bearing
-/// the token its identity's presenter said.
+/// the token its identity's presenter says, or one had for its service
+/// account's key.
 pub struct Client {
     endpoint: Endpoint,
-    authorization: String,
+    authorization: Authorization,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared with the transport
     /// that made this client.
@@ -61,14 +62,17 @@ impl Client {
     /// Speak to the Pub/Sub endpoint at `endpoint` — `http://host:port` or
     /// `https://host:port`, `https://pubsub.googleapis.com` at Google —
     /// presenting `authorization`, the `Authorization` value its identity's
-    /// presenter said: `Bearer <token>`.
+    /// presenter said, `Bearer <token>`, or one renewed for a service
+    /// account's key (`http::grant`).
     ///
     /// # Errors
-    /// Where `endpoint` is not an HTTP URL.
-    pub fn new(endpoint: &str, authorization: &str) -> Result<Self> {
+    /// Where `endpoint` is not an HTTP URL, or a token would go to it in
+    /// the clear ([`Authorization::to`]).
+    pub fn new(endpoint: &str, authorization: impl Into<Authorization>) -> Result<Self> {
+        let endpoint = Endpoint::parse(endpoint)?;
         Ok(Self {
-            endpoint: Endpoint::parse(endpoint)?,
-            authorization: authorization.to_string(),
+            authorization: authorization.into().to(&endpoint)?,
+            endpoint,
             timeout: None,
             connections: Connections::new(),
         })
@@ -166,12 +170,12 @@ impl Client {
             body,
             ..Request::new("POST", format!("/v1/{resource}:{verb}"))
                 .header("Host", &self.endpoint.authority())
-                .header("Authorization", &self.authorization)
                 .header("Content-Type", "application/json")
         };
-        let answer =
+        let answer = self.authorization.exchange(request, |request| {
             self.connections
-                .exchange(&self.endpoint, self.timeout, Offer::Http11, &request)?;
+                .exchange(&self.endpoint, self.timeout, Offer::Http11, request)
+        })?;
         let answer = judge(answer)?;
         serde_json::from_slice(&answer.body)
             .map_err(|e| protocol_error(format!("an answer that is not JSON: {e}")))

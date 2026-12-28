@@ -28,8 +28,10 @@
 //! secret, `secret = "<name>"`, a `password` the Administration Database
 //! keeps, or a Party's `bearer` identity's (ADR-0019 clause 3), read at each
 //! request (ADR-0019, amendment 2026-10-29; ADR-0015, amendment
-//! 2026-11-25). Obtaining it is outside: a token Google issues expires
-//! within the hour, and is set again.
+//! 2026-11-25). A secret that is a service account's key file
+//! is exchanged for a token, renewed as a request finds it near its end or
+//! refused (`http::grant`); a token set as it is expires within the hour,
+//! and is set again.
 //!
 //! ```text
 //! client.rs    Xmip's side: publish, pull, acknowledge, nack; JSON by serde
@@ -82,9 +84,9 @@ use std::time::Duration;
 #[cfg(feature = "default")]
 pub use client::{Client, MAX_MESSAGES, Received};
 #[cfg(feature = "default")]
-use http::bearer;
-#[cfg(feature = "default")]
 use http::endpoint::Connections;
+#[cfg(feature = "default")]
+use http::grant::{Grants, Reach};
 #[cfg(feature = "default")]
 use net::ceiling;
 #[cfg(feature = "default")]
@@ -95,6 +97,11 @@ use transport::error::{Result, TransportError};
 use transport::{Acknowledgement, Arrived, Configured, Directions, Headers, Transport, Verdict};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
+
+/// The scope a service account's token is asked for: publishing, pulling
+/// and acknowledging.
+#[cfg(feature = "default")]
+const SCOPE: &str = "https://www.googleapis.com/auth/pubsub";
 
 /// The largest message Pub/Sub carries: ten mebibytes, the number its own
 /// refusal names.
@@ -128,6 +135,8 @@ pub struct PubSubTransport {
     /// The connections kept to the service, shared by every client this
     /// makes.
     connections: Connections,
+    /// The tokens had for a service account's key, shared by every clone.
+    grants: Grants,
     /// The identity the Location presents — its own secret or a Party's
     /// `bearer` identity — whose secret is the bearer token, read at each
     /// request (ADR-0019, amendments 2026-10-29 and 2026-12-03; ADR-0015,
@@ -170,6 +179,7 @@ impl PubSubTransport {
             token: String::new(),
             timeout: None,
             connections: Connections::new(),
+            grants: Grants::new(SCOPE),
             presenting: None,
         }
     }
@@ -182,25 +192,27 @@ impl PubSubTransport {
     }
 
     /// The client this transport speaks through, presenting what the
-    /// identity it is handed says in `Authorization`, read now, or the
-    /// token it was built with.
+    /// identity it is handed says in `Authorization`, read now, a token had
+    /// for the service account's key it holds, or the token it was built
+    /// with.
     ///
     /// # Errors
     /// Where the endpoint is not an HTTP URL, the secret is not set, cannot
     /// be read or is no password, or its presenter refuses it.
     pub fn client(&self) -> Result<Client> {
-        let secure = net::Endpoint::parse(&self.endpoint)?.secure();
-        let channel = transport::Channel::protected_if(secure);
-        let presenting = self.presenting.as_ref();
-        let authorization = transport::presenting::said_in(
-            presenting,
-            transport::Frame::Authorization,
-            "",
-            &channel,
+        let channel = http::endpoint::channel(&net::Endpoint::parse(&self.endpoint)?);
+        let reach = Reach {
+            connections: self.connections.clone(),
+            timeout: self.timeout,
+        };
+        let authorization = self.grants.authorization(
+            self.presenting.as_ref(),
+            &self.token,
+            channel,
+            reach,
             self.name(),
         )?;
-        let authorization = authorization.unwrap_or_else(|| bearer::authorization(&self.token));
-        let client = Client::new(&self.endpoint, &authorization)?;
+        let client = Client::new(&self.endpoint, authorization)?;
         Ok(client
             .sharing(self.connections.clone())
             .timing_out_after(self.timeout))
@@ -300,6 +312,10 @@ impl Transport for PubSubTransport {
         transport::Sending::Gathered(
             "one Pub/Sub message carries the whole body, encoded in its JSON",
         )
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a pull answers each message whole inside its JSON")
     }
 
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
@@ -560,6 +576,30 @@ mod tests {
             events,
             [Event::Published(Taken::new(topic, b"UNB".to_vec()))]
         );
+    }
+
+    /// A Location whose secret is a service account's key sends with a token
+    /// had for it, and one the service refuses is renewed within the send.
+    #[test]
+    fn a_service_accounts_key_is_exchanged_and_a_refused_token_is_renewed() {
+        use transport::secured::Kept;
+        let server = fixture::TokenServer::issuing(&["ya29.first", "ya29.second"], 3600);
+        let kept = Arc::new(Kept::default());
+        let key = fixture::service_account(server.uri());
+        kept.set("party-x.account", xcore::SecretKind::Password, &key);
+        let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let session = node("http://x", "ya29.second").session();
+        let far_end = fixture::serving(session, listener, 3, Session::serve_one);
+        let near = node(&format!("http://{address}"), "")
+            .presenting(kept.presenting_in("party-x.account", PubSubTransport::OWN))
+            .expect("a Location presents its secret");
+        let clone = near.clone();
+        clone.send("", b"one").expect("sent with the second token");
+        near.send("", b"two").expect("sent with the one kept");
+        let (session, events) = far_end.join().expect("thread");
+        assert_eq!(events[0], Event::Refused("UNAUTHENTICATED".to_string()));
+        assert_eq!(session.messages().len(), 2);
+        assert_eq!(server.asked().len(), 2);
     }
 
     #[test]
