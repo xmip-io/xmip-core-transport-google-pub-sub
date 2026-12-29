@@ -273,7 +273,10 @@ fn refused(code: u16, status: &str, message: &str) -> (Event, Response) {
 fn answered(code: u16, body: &Value) -> Response {
     Response {
         body: body.to_string().into_bytes(),
-        ..Response::new(code).header("Content-Type", "application/json; charset=UTF-8")
+        ..Response::new(code).header(
+            codec::header::CONTENT_TYPE,
+            "application/json; charset=UTF-8",
+        )
     }
 }
 
@@ -287,7 +290,7 @@ mod tests {
 
     fn bearing(path: &str, document: &Value) -> Request {
         Request::new("POST", path)
-            .header("Authorization", "Bearer ya29.token")
+            .header(codec::header::AUTHORIZATION, "Bearer ya29.token")
             .body(document.to_string().as_bytes())
     }
 
@@ -373,11 +376,12 @@ mod tests {
         let (_, response) = session.answer(&bearing(&publish, &json!("not an object")));
         assert_eq!(response.status, 400);
         let broken = Request::new("POST", &publish)
-            .header("Authorization", "Bearer ya29.token")
+            .header(codec::header::AUTHORIZATION, "Bearer ya29.token")
             .body(b"not json");
         let (_, response) = session.answer(&broken);
         assert_eq!(response.status, 400, "not JSON");
-        let wrong = Request::new("POST", &publish).header("Authorization", "Bearer other");
+        let wrong =
+            Request::new("POST", &publish).header(codec::header::AUTHORIZATION, "Bearer other");
         let (event, response) = session.answer(&wrong);
         assert_eq!(
             (event, response.status),

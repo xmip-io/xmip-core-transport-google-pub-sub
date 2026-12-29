@@ -169,8 +169,8 @@ impl Client {
         let request = Request {
             body,
             ..Request::new("POST", format!("/v1/{resource}:{verb}"))
-                .header("Host", &self.endpoint.authority())
-                .header("Content-Type", "application/json")
+                .header(codec::header::HOST, &self.endpoint.authority())
+                .header(codec::header::CONTENT_TYPE, codec::mime::JSON)
         };
         let answer = self.authorization.exchange(request, |request| {
             self.connections
