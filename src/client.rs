@@ -230,20 +230,12 @@ pub(crate) fn text<'a>(document: &'a Value, pointer: &str) -> &'a str {
 /// # Errors
 /// Where the status is not 2xx.
 pub fn judge(response: Response) -> Result<Response> {
-    status::judge("Pub/Sub", response, reason, |_| false)
-}
-
-/// The message an error answer carries, or nothing.
-fn reason(response: &Response) -> String {
-    serde_json::from_slice::<Value>(&response.body)
-        .ok()
-        .and_then(|error| {
-            error
-                .pointer("/error/message")?
-                .as_str()
-                .map(str::to_string)
-        })
-        .unwrap_or_default()
+    status::judge(
+        "Pub/Sub",
+        response,
+        |answer| status::member(answer, "/error/message"),
+        |_| false,
+    )
 }
 
 #[cfg(test)]

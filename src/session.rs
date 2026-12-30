@@ -22,7 +22,7 @@ use transport::error::Result;
 use transport::in_memory::Queues;
 
 use crate::{ceiling, client, origin, refusal};
-use http::{bearer, server};
+use http::{bearer, server, status};
 use net::http::{Request, Response};
 
 /// What the client did, as [`Session::serve_one`] reports it.
@@ -261,23 +261,15 @@ fn acknowledged(document: &Value) -> Vec<String> {
 }
 
 fn answer(body: &Value) -> Response {
-    answered(200, body)
+    status::json(200, body)
 }
 
 fn refused(code: u16, status: &str, message: &str) -> (Event, Response) {
     let body = json!({ "error": { "code": code, "message": message, "status": status } });
-    (Event::Refused(status.to_string()), answered(code, &body))
-}
-
-/// `body` as the answer with `code`, its text moved into the body.
-fn answered(code: u16, body: &Value) -> Response {
-    Response {
-        body: body.to_string().into_bytes(),
-        ..Response::new(code).header(
-            codec::header::CONTENT_TYPE,
-            "application/json; charset=UTF-8",
-        )
-    }
+    (
+        Event::Refused(status.to_string()),
+        status::json(code, &body),
+    )
 }
 
 #[cfg(test)]
