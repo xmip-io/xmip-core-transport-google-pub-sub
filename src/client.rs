@@ -6,7 +6,7 @@
 //! `POST /v1/projects/<p>/subscriptions/<s>:pull`, `POST …:acknowledge`,
 //! `POST …:modifyAckDeadline`.
 //! The token is what its identity's presenter says, `Authorization: Bearer`
-//! (`authenticate/bearer`), as it is, or one had for a service account's key
+//! (`identity/bearer`), as it is, or one had for a service account's key
 //! and renewed as a call finds it near its end (`http::grant`).
 
 use std::fmt;
